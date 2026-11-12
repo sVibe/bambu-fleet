@@ -11,6 +11,7 @@ import { z } from "zod";
 import type { QueueFile, QueueItem } from "../../api-types.ts";
 import { audit, requireRole } from "../auth.ts";
 import type { AppEnv } from "../env.ts";
+import { countPrintedRun } from "../ingest.ts";
 import { fleetLive } from "../live.ts";
 import { type MatchPrinter, rankPrinters } from "../matcher.ts";
 import { parseJson } from "../util.ts";
@@ -189,10 +190,12 @@ const ITEM_SELECT = `
   JOIN files f ON f.md5 = q.file_md5
   LEFT JOIN printers p ON p.serial = q.assigned_printer`;
 
+/** Statuses of the active view: items waiting for a printer, printing, or waiting for an operator's review. */
+const ACTIVE = "('queued', 'assigned', 'dispatched', 'printing', 'review')";
 /** Open items first by priority then age; finished ones after, newest first. */
-const ITEM_ORDER = `ORDER BY CASE WHEN q.status IN ('queued', 'assigned', 'dispatched', 'printing') THEN 0 ELSE 1 END,
-  CASE WHEN q.status IN ('queued', 'assigned', 'dispatched', 'printing') THEN -q.priority ELSE 0 END,
-  CASE WHEN q.status IN ('queued', 'assigned', 'dispatched', 'printing') THEN q.created_at ELSE -q.updated_at END`;
+const ITEM_ORDER = `ORDER BY CASE WHEN q.status IN ${ACTIVE} THEN 0 ELSE 1 END,
+  CASE WHEN q.status IN ${ACTIVE} THEN -q.priority ELSE 0 END,
+  CASE WHEN q.status IN ${ACTIVE} THEN q.created_at ELSE -q.updated_at END`;
 
 interface Fleet {
   printers: MatchPrinter[];
@@ -265,9 +268,7 @@ function toItem(r: ItemRow, fleet: Fleet | null, now: number): QueueItem {
 queue.get("/", async (c) => {
   const view = c.req.query("view") === "history" ? "history" : "active";
   const where =
-    view === "active"
-      ? "WHERE q.status IN ('queued', 'assigned', 'dispatched', 'printing')"
-      : "WHERE q.status IN ('done', 'failed', 'cancelled')";
+    view === "active" ? `WHERE q.status IN ${ACTIVE}` : "WHERE q.status IN ('done', 'failed', 'cancelled')";
   const rows = await c.env.DB.prepare(`${ITEM_SELECT} ${where} ${ITEM_ORDER} LIMIT 500`).all<ItemRow>();
   const fleet = view === "active" ? await loadFleet(c.env) : null;
   const now = Date.now();
@@ -348,19 +349,25 @@ queue.patch("/:id", requireRole("operator"), async (c) => {
 
 /**
  * Operator actions and the statuses they may start from. Moving to printing, done and failed only
- * happens through reconcile in ingest.ts, when the printer reports the job.
+ * happens through reconcile in ingest.ts, when the printer reports the job, or through complete, when an
+ * operator confirms that a run in review printed (it goes back to queued while runs remain).
  */
 const ACTIONS = {
   assign: { from: ["queued", "assigned", "dispatched"], to: "assigned", printer: true },
   dispatch: { from: ["queued", "assigned", "dispatched"], to: "dispatched", printer: true },
-  requeue: { from: ["assigned", "dispatched", "failed", "cancelled"], to: "queued", printer: false },
-  cancel: { from: ["queued", "assigned", "dispatched", "failed"], to: "cancelled", printer: false },
+  requeue: {
+    from: ["assigned", "dispatched", "review", "failed", "cancelled"],
+    to: "queued",
+    printer: false,
+  },
+  cancel: { from: ["queued", "assigned", "dispatched", "review", "failed"], to: "cancelled", printer: false },
+  complete: { from: ["review"], to: "done", printer: false },
 } as const satisfies Record<string, { from: QueueStatus[]; to: QueueStatus; printer: boolean }>;
 type Action = keyof typeof ACTIONS;
 
 const actionSchema = z.object({ printer: z.string().min(1).optional() });
 
-queue.post("/:id/:action{assign|dispatch|requeue|cancel}", requireRole("operator"), async (c) => {
+queue.post("/:id/:action{assign|dispatch|requeue|cancel|complete}", requireRole("operator"), async (c) => {
   const id = c.req.param("id");
   const action = c.req.param("action") as Action;
   const rule = ACTIONS[action];
@@ -369,9 +376,9 @@ queue.post("/:id/:action{assign|dispatch|requeue|cancel}", requireRole("operator
   const db = c.env.DB;
 
   const item = await db
-    .prepare("SELECT status, assigned_printer FROM queue_items WHERE id = ?")
+    .prepare("SELECT status, assigned_printer, quantity, completed FROM queue_items WHERE id = ?")
     .bind(id)
-    .first<{ status: QueueStatus; assigned_printer: string | null }>();
+    .first<{ status: QueueStatus; assigned_printer: string | null; quantity: number; completed: number }>();
   if (!item) return c.json({ error: "Queue item not found" }, 404);
   if (!(rule.from as readonly QueueStatus[]).includes(item.status)) {
     return c.json({ error: `Cannot ${action} an item that is ${item.status}` }, 409);
@@ -390,14 +397,17 @@ queue.post("/:id/:action{assign|dispatch|requeue|cancel}", requireRole("operator
 
   const now = Date.now();
   // The status guard makes concurrent actions on the same item fail instead of overwriting each other.
-  const res = await db
-    .prepare(
-      `UPDATE queue_items SET status = ?, assigned_printer = ?, updated_at = ?,
-         dispatched_at = CASE WHEN ? = 'dispatched' THEN ? WHEN ? = 'queued' THEN NULL ELSE dispatched_at END
-       WHERE id = ? AND status = ?`,
-    )
-    .bind(rule.to, printer, now, rule.to, now, rule.to, id, item.status)
-    .run();
+  const res =
+    action === "complete"
+      ? await countPrintedRun(db, { id, ...item }, item.status, now).run()
+      : await db
+          .prepare(
+            `UPDATE queue_items SET status = ?, assigned_printer = ?, updated_at = ?,
+               dispatched_at = CASE WHEN ? = 'dispatched' THEN ? WHEN ? = 'queued' THEN NULL ELSE dispatched_at END
+             WHERE id = ? AND status = ?`,
+          )
+          .bind(rule.to, printer, now, rule.to, now, rule.to, id, item.status)
+          .run();
   if (res.meta.changes === 0) return c.json({ error: "Queue item changed, reload and try again" }, 409);
   await audit(c, `queue.${action}`, "queue_item", id, printer ? { printer } : undefined);
   return c.json(await loadItem(c.env, id));

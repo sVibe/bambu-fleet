@@ -32,7 +32,7 @@ export function JobPage() {
   if (job.isLoading) return <Loading />;
   if (job.error || !job.data) return <ErrorState error={job.error} />;
   const j = job.data;
-  const stopped = j.status === "failed" || j.status === "cancelled";
+  const stopped = j.status === "failed" || j.status === "cancelled" || j.status === "unknown";
 
   return (
     <>
@@ -74,6 +74,14 @@ export function JobPage() {
             />
           </div>
 
+          {j.status === "unknown" && (
+            <Card className="p-4 text-sm text-ink-2">
+              The agent wasn't watching when this job ended (it was offline, or lost the printer for a while),
+              so it may have finished or been stopped. Progress, layers and filament are from when it was last
+              seen.
+            </Card>
+          )}
+
           {j.errorCode ? (
             <Card className="p-4 text-sm">
               <span className="font-medium">Printer error: </span>
@@ -94,7 +102,7 @@ export function JobPage() {
               <Meta label="File" value={j.fileName} />
               <Meta label="Plate" value={j.plateIndex?.toString()} />
               <Meta label="Started" value={dateTime(j.startedAt)} />
-              <Meta label="Ended" value={dateTime(j.endedAt)} />
+              <Meta label={j.status === "unknown" ? "Last seen" : "Ended"} value={dateTime(j.endedAt)} />
               <Meta label="Cloud task" value={j.taskId} />
               <Meta label="File MD5" value={j.fileMd5} mono />
             </dl>
@@ -114,7 +122,9 @@ function PiecesFact({ job }: { job: JobDetail }) {
   const kinds = new Set(good.map((p) => p.partId)).size;
   const stopped = job.status === "failed" || job.status === "cancelled";
   const notes = [
-    stopped ? "not finished" : job.status === "printing" ? "on the plate" : null,
+    stopped ? "not finished" : null,
+    job.status === "printing" ? "on the plate" : null,
+    job.status === "unknown" ? "may not have finished" : null,
     kinds > 1 ? `${kinds} parts` : null,
     skipped > 0 ? `${skipped} skipped` : null,
   ].filter(Boolean);

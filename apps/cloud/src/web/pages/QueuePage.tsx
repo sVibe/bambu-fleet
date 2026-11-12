@@ -36,6 +36,7 @@ const STATUS: Record<QueueStatus, [Parameters<typeof Badge>[0]["tone"], string]>
   assigned: ["accent", "Assigned"],
   dispatched: ["warning", "Dispatched"],
   printing: ["accent", "Printing"],
+  review: ["warning", "Check outcome"],
   done: ["good", "Done"],
   failed: ["critical", "Failed"],
   cancelled: ["neutral", "Cancelled"],
@@ -474,6 +475,28 @@ function ItemCard({ item, canEdit }: { item: QueueItem; canEdit: boolean }) {
 
       {item.status === "dispatched" && (
         <DispatchPanel item={item} suggestion={assignedSuggestion} canEdit={canEdit} />
+      )}
+      {item.status === "review" && (
+        <div className="mt-4 flex flex-wrap items-center gap-3 border-t border-hairline pt-3 text-sm text-ink-2">
+          <p className="min-w-0 flex-1">
+            The agent missed how this run ended on{" "}
+            <span className="font-medium text-ink">{item.assignedPrinter?.name ?? "the printer"}</span>. Check
+            the plate: mark it printed to count it, or requeue to print it again.
+            {item.jobId && (
+              <>
+                {" "}
+                <Link to={`/jobs/${item.jobId}`} className="text-accent-ink hover:underline">
+                  Open job
+                </Link>
+              </>
+            )}
+          </p>
+          {canEdit && (
+            <Button onClick={() => action.mutate({ action: "complete" })} disabled={action.isPending}>
+              Mark printed
+            </Button>
+          )}
+        </div>
       )}
       {item.status === "printing" && (
         <p className="mt-4 border-t border-hairline pt-3 text-sm text-ink-2">

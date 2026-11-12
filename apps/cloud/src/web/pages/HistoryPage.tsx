@@ -127,6 +127,7 @@ export function HistoryPage() {
           <option value="finished">Finished</option>
           <option value="failed">Failed</option>
           <option value="cancelled">Cancelled</option>
+          <option value="unknown">Outcome unknown</option>
         </Select>
         {filters.material && (
           <Button variant="ghost" onClick={() => set("material", "")}>

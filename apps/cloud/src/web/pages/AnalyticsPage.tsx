@@ -101,7 +101,7 @@ function Dashboard({ data }: { data: StatsResponse }) {
         <StatTile
           label="Jobs"
           value={t.jobs}
-          note={`${t.finished} finished · ${t.failed} failed · ${t.cancelled} cancelled`}
+          note={`${t.finished} finished · ${t.failed} failed · ${t.cancelled} cancelled${t.unknown ? ` · ${t.unknown} unknown` : ""}`}
         />
         <StatTile label="Success rate" value={percent(t.successRate)} note="finished ÷ (finished + failed)" />
         <StatTile label="Print time" value={`${t.printHours} h`} />

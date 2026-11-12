@@ -9,6 +9,7 @@ import {
   normalizeJobName,
   normalizePartName,
   partNumberFromName,
+  type QueueStatus,
 } from "@fleet/shared";
 import { plateIndexFromPath } from "@fleet/threemf";
 import { Hono } from "hono";
@@ -209,6 +210,7 @@ async function linkQueueItem(
 /**
  * Close the run of a printing queue item: a finished job counts towards its quantity and re-queues the
  * item until enough are printed; a failed or cancelled job marks it failed for an operator to look at.
+ * When the agent missed how the job ended, the item waits in review for an operator to say whether it printed.
  */
 async function finishQueueItem(
   db: D1Database,
@@ -220,23 +222,33 @@ async function finishQueueItem(
     .bind(e.jobId)
     .first<{ id: string; quantity: number; completed: number }>();
   if (!item) return [];
-  if (e.status !== "finished") {
-    return [
-      db.prepare("UPDATE queue_items SET status = 'failed', updated_at = ? WHERE id = ?").bind(now, item.id),
-    ];
-  }
-  const completed = item.completed + 1;
-  const status = completed >= item.quantity ? "done" : "queued";
+  if (e.status === "finished") return [countPrintedRun(db, item, "printing", now)];
+  const status = e.status === "unknown" ? "review" : "failed";
   return [
-    db
-      .prepare(
-        `UPDATE queue_items SET completed = ?, status = ?, updated_at = ?,
-           assigned_printer = CASE WHEN ? = 'queued' THEN NULL ELSE assigned_printer END,
-           dispatched_at = CASE WHEN ? = 'queued' THEN NULL ELSE dispatched_at END
-         WHERE id = ?`,
-      )
-      .bind(completed, status, now, status, status, item.id),
+    db.prepare("UPDATE queue_items SET status = ?, updated_at = ? WHERE id = ?").bind(status, now, item.id),
   ];
+}
+
+/**
+ * Count one printed run of a queue item that is still in status `from`: done once its quantity is
+ * reached, otherwise back in the queue for another printer.
+ */
+export function countPrintedRun(
+  db: D1Database,
+  item: { id: string; quantity: number; completed: number },
+  from: QueueStatus,
+  now: number,
+): D1PreparedStatement {
+  const completed = item.completed + 1;
+  const status: QueueStatus = completed >= item.quantity ? "done" : "queued";
+  return db
+    .prepare(
+      `UPDATE queue_items SET completed = ?, status = ?, updated_at = ?,
+         assigned_printer = CASE WHEN ? = 'queued' THEN NULL ELSE assigned_printer END,
+         dispatched_at = CASE WHEN ? = 'queued' THEN NULL ELSE dispatched_at END
+       WHERE id = ? AND status = ?`,
+    )
+    .bind(completed, status, now, status, status, item.id, from);
 }
 
 async function loadJob(db: D1Database, jobId: string): Promise<JobRow | null> {
@@ -248,7 +260,10 @@ async function loadJob(db: D1Database, jobId: string): Promise<JobRow | null> {
     .first<JobRow>();
 }
 
-/** Grams consumed: the whole estimate for finished jobs, up to the stop layer otherwise. */
+/**
+ * Grams consumed: the whole estimate for finished jobs, up to the stop layer otherwise. For an unknown
+ * ending that is the last layer the agent saw, a lower bound.
+ */
 function actualWeight(
   status: JobStatus,
   est: number | null,
