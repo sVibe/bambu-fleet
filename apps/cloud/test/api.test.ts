@@ -93,7 +93,7 @@ describe("ingest auth", () => {
 });
 
 describe("job lifecycle", () => {
-  async function runJob(status: "finished" | "failed", layer: number, partNames?: string[]) {
+  async function runJob(status: "finished" | "failed" | "unknown", layer: number, partNames?: string[]) {
     const analysis = await sampleAnalysis();
     partNames?.forEach((name, i) => {
       const part = analysis.parts[i];
@@ -172,6 +172,21 @@ describe("job lifecycle", () => {
     // Layer 2 of 4 ends at 54.41% of the plate's extrusion: 18.8 g × 0.5441.
     expect(detail.actualWeightG).toBeCloseTo(10.23, 2);
     expect(detail.errorCode).toBe(117473297);
+  });
+
+  it("records a job whose ending the agent missed as unknown, counted only up to where it was seen", async () => {
+    await runJob("unknown", 2);
+    const detail = (await (await call(`/api/jobs/${JOB}`, { as: ADMIN })).json()) as JobDetail;
+    expect(detail).toMatchObject({ status: "unknown", layerAtEnd: 2 });
+    expect(detail.actualWeightG).toBeCloseTo(10.23, 2);
+    const filtered = (await (
+      await call("/api/jobs?status=unknown", { as: ADMIN })
+    ).json()) as JobListResponse;
+    expect(filtered.items.map((j) => j.id)).toEqual([JOB]);
+    const stats = (await (
+      await call("/api/stats?from=0&to=99999999", { as: ADMIN })
+    ).json()) as StatsResponse;
+    expect(stats.totals).toMatchObject({ jobs: 1, unknown: 1, cancelled: 0, successRate: null });
   });
 
   it("ignores redelivered events", async () => {

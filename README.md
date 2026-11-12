@@ -35,6 +35,9 @@ Printers (cloud mode) ──MQTT 8883 (read) / FTPS 990 (read)──▶ LAN agen
   prime-tower extrusion as separate "waste".
 - **Failed or cancelled jobs.** These count filament only up to the layer where they stopped, using a per-layer
   extrusion curve from the same parse.
+- **Endings the agent missed.** A job is only called cancelled when the agent saw it stop. If the agent was off,
+  or heard nothing from the printer for 15 minutes, and then finds the printer idle or on another job, the job
+  ends as "outcome unknown" at the progress last seen. FINISH and FAILED reports are still trusted.
 
 ## Local development
 
@@ -212,6 +215,8 @@ The **Queue** page plans prints across the fleet. Starting each print stays a hu
    - It matches when the job name equals the item's file name or title (case-insensitive, without `.gcode.3mf`)
      and the job started within 2 hours of dispatch.
    - The item moves to printing. On `job.ended` it moves to done, or to failed if the job failed or was cancelled.
+     If the job's outcome is unknown, the item waits in "check outcome" until an operator marks it printed (which
+     counts the run), requeues it or cancels it.
    - With more than one copy, a finished run puts the item back in the queue until all copies are printed.
    - Items that never link (for example, after the job was renamed in Studio) can be requeued or cancelled.
 

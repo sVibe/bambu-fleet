@@ -6,6 +6,8 @@ export const QUEUE_STATUSES = [
   "assigned",
   "dispatched",
   "printing",
+  /** The agent missed how the job ended; an operator confirms whether it printed. */
+  "review",
   "done",
   "failed",
   "cancelled",

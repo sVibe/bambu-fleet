@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { JobTracker, type TrackedJob, type TrackerStore } from "../src/jobTracker.ts";
+import { JobTracker, REPORT_GAP_MS, type TrackedJob, type TrackerStore } from "../src/jobTracker.ts";
 
 class MemoryStore implements TrackerStore {
   jobs = new Map<string, TrackedJob>();
@@ -91,14 +91,109 @@ describe("JobTracker", () => {
 
   it("starts a new job when the cloud task id changes mid-print", () => {
     const { tracker } = setup();
-    tracker.update({ gcode_state: "RUNNING", task_id: "1", subtask_name: "One" }, [], 1);
-    const out = tracker.update({ gcode_state: "PREPARE", task_id: "2", subtask_name: "Two" }, [], 2);
+    tracker.update(
+      { gcode_state: "RUNNING", task_id: "1", subtask_name: "One", mc_percent: 40, layer_num: 8 },
+      [],
+      1,
+    );
+    const out = tracker.update(
+      { gcode_state: "PREPARE", task_id: "2", subtask_name: "Two", mc_percent: 0, layer_num: 0 },
+      [],
+      2,
+    );
     expect(
       out.map((o) => [o.event.type, o.event.type === "job.ended" ? o.event.status : o.event.name]),
     ).toEqual([
       ["job.ended", "cancelled"],
       ["job.started", "Two"],
     ]);
+    // The old job's numbers are what was last seen of it, not the new task's.
+    expect(out[0]?.event).toMatchObject({ endedAt: 2, progressPct: 40, layer: 8 });
+  });
+
+  it("doesn't call a job cancelled when the next task is found after a restart", () => {
+    // 2026-11-12: the agent was off overnight; in the morning the H2D was already on the next job.
+    const store = new MemoryStore();
+    const before = setup(store).tracker;
+    const [started] = before.update(
+      { gcode_state: "RUNNING", task_id: "1", subtask_name: "24V_20stk", mc_percent: 63, layer_num: 210 },
+      [],
+      1_000,
+    );
+    before.update({ gcode_state: "RUNNING", task_id: "1", mc_percent: 64, layer_num: 214 }, [], 2_000);
+
+    const after = new JobTracker("SN1", store, () => "new");
+    const out = after.update(
+      { gcode_state: "RUNNING", task_id: "2", subtask_name: "Next", mc_percent: 5, layer_num: 3 },
+      [],
+      9_000_000,
+    );
+    expect(out.map((o) => o.event.type)).toEqual(["job.ended", "job.started"]);
+    expect(out[0]?.event).toMatchObject({
+      jobId: started?.job.jobId,
+      status: "unknown",
+      at: 9_000_000,
+      endedAt: 2_000,
+      progressPct: 64,
+      layer: 214,
+    });
+    expect(after.current).toMatchObject({ taskId: "2", name: "Next" });
+  });
+
+  it("doesn't call a job cancelled when the printer went quiet before the next task", () => {
+    const { tracker } = setup();
+    tracker.update({ gcode_state: "RUNNING", task_id: "1", subtask_name: "One", mc_percent: 90 }, [], 1_000);
+    // Reports a little under the gap apart still count as watching.
+    tracker.update({ gcode_state: "RUNNING", task_id: "1", mc_percent: 95 }, [], REPORT_GAP_MS);
+    const out = tracker.update({ gcode_state: "PREPARE", task_id: "2" }, [], 2 * REPORT_GAP_MS + 1);
+    expect(out[0]?.event).toMatchObject({ status: "unknown", endedAt: REPORT_GAP_MS, progressPct: 95 });
+  });
+
+  it("treats IDLE after a restart or a gap as unknown, not cancelled", () => {
+    const store = new MemoryStore();
+    setup(store).tracker.update({ gcode_state: "RUNNING", subtask_name: "A", mc_percent: 20 }, [], 1);
+    const restarted = new JobTracker("SN1", store, () => "x");
+    expect(restarted.update({ gcode_state: "IDLE" }, [], 100)[0]?.event).toMatchObject({
+      status: "unknown",
+      progressPct: 20,
+    });
+
+    const { tracker } = setup();
+    tracker.update({ gcode_state: "RUNNING", subtask_name: "B" }, [], 1);
+    const out = tracker.update({ gcode_state: "IDLE" }, [], 2 + REPORT_GAP_MS);
+    expect(out[0]?.event).toMatchObject({ status: "unknown" });
+  });
+
+  it("trusts FINISH and FAILED after a restart unless they belong to another task", () => {
+    const store = new MemoryStore();
+    setup(store).tracker.update({ gcode_state: "RUNNING", task_id: "1", subtask_name: "A" }, [], 1);
+    const failed = new JobTracker("SN1", store, () => "x");
+    expect(
+      failed.update({ gcode_state: "FAILED", task_id: "1", print_error: 117473297 }, [], 9)[0]?.event,
+    ).toMatchObject({
+      status: "failed",
+    });
+
+    setup(store).tracker.update({ gcode_state: "RUNNING", task_id: "1", subtask_name: "A" }, [], 1);
+    const other = new JobTracker("SN1", store, () => "y");
+    expect(other.update({ gcode_state: "FINISH", task_id: "2" }, [], 9)[0]?.event).toMatchObject({
+      status: "unknown",
+    });
+  });
+
+  it("restores jobs saved before last-seen progress was tracked", () => {
+    const store = new MemoryStore();
+    setup(store).tracker.update({ gcode_state: "RUNNING", task_id: "1", subtask_name: "Old" }, [], 1);
+    const saved = store.jobs.get("SN1") as Partial<TrackedJob>;
+    delete saved.lastSeenAt;
+    delete saved.progressPct;
+    delete saved.layer;
+    const out = new JobTracker("SN1", store, () => "x").update(
+      { gcode_state: "RUNNING", task_id: "2" },
+      [],
+      50,
+    );
+    expect(out[0]?.event).toMatchObject({ status: "unknown", endedAt: 50, progressPct: null, layer: null });
   });
 
   it("keeps the job id across agent restarts", () => {

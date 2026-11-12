@@ -1,6 +1,12 @@
 import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { type IngestEvent, md5Hex, type PrinterLiveState, type QueuePlateInput } from "@fleet/shared";
+import {
+  type IngestEvent,
+  type JobEndStatus,
+  md5Hex,
+  type PrinterLiveState,
+  type QueuePlateInput,
+} from "@fleet/shared";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { QueueFile, QueueItem } from "../src/api-types.ts";
 import { sha256Hex } from "../src/worker/auth.ts";
@@ -456,7 +462,7 @@ describe("reconcile", () => {
     return jobId;
   }
 
-  async function endJob(serial: string, jobId: string, status: "finished" | "failed" | "cancelled") {
+  async function endJob(serial: string, jobId: string, status: JobEndStatus) {
     await ingest([
       {
         type: "job.ended",
@@ -502,6 +508,30 @@ describe("reconcile", () => {
     await endJob(P1S, jobId, "cancelled");
     expect(await getItem(item.id)).toMatchObject({ status: "failed", completed: 0 });
     expect((await act(item.id, "requeue")).status).toBe(200);
+  });
+
+  it("leaves the item for an operator to review when the job's ending was missed", async () => {
+    const item = await dispatched({ quantity: 2 });
+    const jobId = await startJob(P1S, "Bracket set", Date.now());
+    await endJob(P1S, jobId, "unknown");
+    expect(await getItem(item.id)).toMatchObject({ status: "review", completed: 0, jobId });
+    const active = await json<QueueItem[]>(call("/api/queue", { as: VIEWER }));
+    expect(active.map((i) => i.id)).toEqual([item.id]);
+
+    expect((await act(item.id, "complete")).status).toBe(200);
+    expect(await getItem(item.id)).toMatchObject({ status: "queued", completed: 1, assignedPrinter: null });
+    expect((await act(item.id, "complete")).status).toBe(409);
+  });
+
+  it("completes a reviewed item's last run, or requeues it without counting", async () => {
+    const done = await dispatched();
+    await endJob(P1S, await startJob(P1S, "Bracket set", Date.now()), "unknown");
+    expect(await json<QueueItem>(act(done.id, "complete"))).toMatchObject({ status: "done", completed: 1 });
+
+    const again = await enqueue();
+    await act(again.id, "dispatch", { printer: P1S });
+    await endJob(P1S, await startJob(P1S, "Bracket set", Date.now()), "unknown");
+    expect(await json<QueueItem>(act(again.id, "requeue"))).toMatchObject({ status: "queued", completed: 0 });
   });
 
   it("re-queues an item until its quantity is printed", async () => {

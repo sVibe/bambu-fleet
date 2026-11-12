@@ -28,7 +28,8 @@ stats.get("/stats", async (c) => {
       .prepare(
         `SELECT COUNT(*) AS jobs,
            SUM(j.status = 'finished') AS finished, SUM(j.status = 'failed') AS failed,
-           SUM(j.status = 'cancelled') AS cancelled, SUM(j.status = 'printing') AS printing,
+           SUM(j.status = 'cancelled') AS cancelled, SUM(j.status = 'unknown') AS unknown,
+           SUM(j.status = 'printing') AS printing,
            SUM(${CONSUMED}) AS grams,
            SUM(CASE WHEN j.status = 'finished' THEN COALESCE(j.waste_g, 0) ELSE 0 END) AS waste_g,
            SUM(COALESCE(j.duration_s, 0)) / 3600.0 AS hours
@@ -79,6 +80,7 @@ stats.get("/stats", async (c) => {
       finished,
       failed,
       cancelled: t.cancelled ?? 0,
+      unknown: t.unknown ?? 0,
       printing: t.printing ?? 0,
       grams: round(t.grams),
       wasteG: round(t.waste_g),

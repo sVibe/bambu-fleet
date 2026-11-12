@@ -77,6 +77,7 @@ const JOB_STATUS: Record<JobStatus, [Tone, string]> = {
   finished: ["good", "Finished"],
   failed: ["critical", "Failed"],
   cancelled: ["neutral", "Cancelled"],
+  unknown: ["warning", "Outcome unknown"],
 };
 
 export function JobStatusBadge({ status }: { status: JobStatus }) {

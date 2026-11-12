@@ -144,11 +144,13 @@ export interface StatsResponse {
     finished: number;
     failed: number;
     cancelled: number;
+    /** Jobs that ended while the agent wasn't watching, so their outcome isn't known. */
+    unknown: number;
     printing: number;
     grams: number;
     wasteG: number;
     printHours: number;
-    /** finished / (finished + failed); cancellations excluded. Null without ended jobs. */
+    /** finished / (finished + failed); cancellations and unknown endings excluded. Null without ended jobs. */
     successRate: number | null;
   };
   byPeriod: Array<{ period: string; material: string; grams: number }>;

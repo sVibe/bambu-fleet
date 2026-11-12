@@ -1,8 +1,14 @@
 import { z } from "zod";
 import { amsUnitSchema, printerLiveStateSchema } from "./printer.ts";
 
-export const JOB_STATUSES = ["printing", "finished", "failed", "cancelled"] as const;
+/**
+ * How a job ended. `unknown`: the agent wasn't watching when it ended (it was off, or lost the printer for a
+ * while) and found the printer idle or on another job, so the job may have finished or been stopped.
+ */
+export const JOB_END_STATUSES = ["finished", "failed", "cancelled", "unknown"] as const;
+export const JOB_STATUSES = ["printing", ...JOB_END_STATUSES] as const;
 export type JobStatus = (typeof JOB_STATUSES)[number];
+export type JobEndStatus = (typeof JOB_END_STATUSES)[number];
 
 export const filamentUsageSchema = z.object({
   /** Slicer filament id, starting at 1 (`<filament id>` in slice_info.config). */
@@ -86,8 +92,9 @@ export const jobEndedEvent = z.object({
   ...eventBase,
   type: z.literal("job.ended"),
   jobId: z.string(),
+  /** For an `unknown` ending: when the job was last seen running, with the progress and layer seen then. */
   endedAt: z.number(),
-  status: z.enum(["finished", "failed", "cancelled"]),
+  status: z.enum(JOB_END_STATUSES),
   progressPct: z.number().nullable(),
   layer: z.number().int().nullable(),
   totalLayers: z.number().int().nullable(),
