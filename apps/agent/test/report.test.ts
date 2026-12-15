@@ -1,5 +1,6 @@
+import type { ThreeMfHeader } from "@fleet/threemf";
 import { describe, expect, it } from "vitest";
-import { chooseFile, parseListTime } from "../src/fetchers/ftps.ts";
+import { chooseFile, justSent, parseListTime } from "../src/fetchers/ftps.ts";
 import { sameJobName } from "../src/fetchers/types.ts";
 import { fileBaseName } from "../src/jobTracker.ts";
 import { mergeReport, normalizeReport } from "../src/report.ts";
@@ -94,18 +95,55 @@ describe("file matching", () => {
     expect(fileBaseName("/sdcard/Widget.gcode.3mf")).toBe("Widget");
   });
 
-  it("prefers a name match, then a file written near the job start", () => {
-    const file = (name: string, modifiedAt: number | null) => ({
-      dir: "/cache",
-      info: { name, isFile: true } as never,
-      modifiedAt,
-    });
-    const request = { jobId: "j", serial: "s", name: "Gears", gcodeFile: null, startedAt: 10_000_000 };
-    const named = file("Gears.gcode.3mf", 1);
-    const recent = file("x.gcode.3mf", 10_000_000 - 60_000);
-    expect(chooseFile([recent, named], request)).toBe(named);
-    expect(chooseFile([recent, file("old.3mf", 1)], { ...request, name: "Nope" })).toBe(recent);
-    expect(chooseFile([file("old.3mf", 1)], { ...request, name: "Nope" })).toBeNull();
+  const file = (name: string, size: number, header: Partial<ThreeMfHeader> = {}, modifiedAt = 1) => ({
+    dir: "/",
+    info: { name, size, isFile: true } as never,
+    modifiedAt,
+    header: { title: null, plateIndex: 1, layers: null, timeS: null, ...header },
+  });
+  const request = {
+    jobId: "j",
+    serial: "s",
+    name: "2600111",
+    gcodeFile: "/data/Metadata/plate_1.gcode",
+    startedAt: 10_000_000,
+  };
+  const hours = (h: number) => h * 3600;
+  const four = file("2600111 v2_4stk_DPJ.gcode.3mf", 4, { title: "2600111", layers: 119, timeS: hours(6.1) });
+  const six = file("2600111 v2_6stk_NPJ.gcode.3mf", 6, { title: "2600111", layers: 119, timeS: hours(9) });
+  const unrelated = file("Faucet cleaner lid.gcode.3mf", 9, { layers: 119, timeS: hours(9) }, 10_000_000);
+
+  it("finds a file started from the printer's screen by its title, layers and print time", () => {
+    const all = [unrelated, four, six];
+    expect(chooseFile(all, { ...request, facts: { layers: 119, totalMin: 9.1 * 60 } })).toBe(six);
+    expect(chooseFile(all, { ...request, facts: { layers: 119, totalMin: 6 * 60 } })).toBe(four);
+    // A file named like the job doesn't win over the one that fits the print.
+    const old = file("2600111.gcode.3mf", 7, { title: "2600111", layers: 119, timeS: hours(11) });
+    expect(chooseFile([old, six], { ...request, facts: { layers: 119, totalMin: 9.1 * 60 } })).toBe(six);
+  });
+
+  it("leaves a job without a file rather than guess", () => {
+    const facts = { layers: 119, totalMin: 9 * 60 };
+    expect(chooseFile([unrelated], { ...request, facts })).toBeNull();
+    expect(chooseFile([six], { ...request, facts: { layers: 80, totalMin: 9 * 60 } })).toBeNull();
+    expect(chooseFile([six], { ...request, facts: { layers: 119, totalMin: 3 * 60 } })).toBeNull();
+    // Variants that only the print time could tell apart.
+    expect(chooseFile([four, six], { ...request, facts: { layers: 119, totalMin: null } })).toBeNull();
+    expect(chooseFile([four, six], request)).toBeNull();
+    expect(chooseFile([six, { ...six, dir: "/cache" }], request)).not.toBeNull();
+    // The header describes plate 1 only, so it can't rule out plate 2.
+    const plate2 = {
+      ...request,
+      gcodeFile: "/data/Metadata/plate_2.gcode",
+      facts: { layers: 5, totalMin: 9 },
+    };
+    expect(chooseFile([six], plate2)).toBe(six);
+  });
+
+  it("takes a cloud job's file straight away only if it was just written", () => {
+    const sent = file("2600111.gcode.3mf", 1, {}, 10_000_000 - 60_000);
+    expect(justSent([unrelated, sent], request)).toBe(sent);
+    expect(justSent([unrelated, file("2600111.gcode.3mf", 1, {}, 1)], request)).toBeNull();
   });
 
   it("parses Unix LIST dates as UTC", () => {

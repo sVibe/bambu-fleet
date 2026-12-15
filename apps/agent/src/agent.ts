@@ -4,13 +4,14 @@ import {
   type IngestStateResponse,
   MAX_EVENTS_PER_BATCH,
   type PrinterLiveState,
+  toGcodeState,
 } from "@fleet/shared";
 import { analyzeThreeMf, plateIndexFromPath, selectPlate } from "@fleet/threemf";
 import type { CloudSender } from "./cloud.ts";
 import type { JobFileFetcher } from "./fetchers/types.ts";
 import { JobTracker } from "./jobTracker.ts";
 import { errorMessage, type Logger } from "./log.ts";
-import { mergeReport, normalizeReport, type RawPrint } from "./report.ts";
+import { mergeReport, normalizeReport, type RawPrint, reportFields } from "./report.ts";
 import type { PrinterSource } from "./sources/types.ts";
 import type { AgentStore, AnalysisRequest } from "./store.ts";
 
@@ -56,11 +57,20 @@ export interface AgentStatus {
 
 /** Retry schedule for a job file that isn't on the printer's storage yet. */
 const ANALYSIS_BACKOFF_MS = [60_000, 3 * 60_000, 10 * 60_000, 30 * 60_000];
+/** How often to check whether a starting print has reported its facts. */
+const FACTS_RETRY_MS = 60_000;
+/** A new job's reports can repeat the previous job's layers for a moment. */
+const FACTS_SETTLE_MS = 30_000;
 const HEARTBEAT_MS = 30_000;
 /** Clock difference from the dashboard above which the agent warns. */
 const CLOCK_SKEW_WARN_MS = 60_000;
 /** Repeat a recurring warning at most this often. */
 const WARN_EVERY_MS = 10 * 60_000;
+
+/** Calibration and similar jobs run G-code from the printer's firmware, so there is no 3MF to fetch. */
+function isBuiltInGcode(gcodeFile: string | null): boolean {
+  return gcodeFile?.startsWith("/usr/") ?? false;
+}
 
 /** Wires a printer source to the job tracker, the analysis queue and the cloud uploader. */
 export class Agent {
@@ -74,6 +84,8 @@ export class Agent {
   private readonly timers: NodeJS.Timeout[] = [];
   private readonly busy = new Set<string>();
   private readonly warnedAt = new Map<string, number>();
+  /** Jobs whose facts are recorded, by printer. */
+  private readonly factsFor = new Map<string, string>();
   private readonly status: AgentStatus;
 
   constructor(deps: AgentDeps) {
@@ -156,13 +168,14 @@ export class Agent {
       this.deps.store.enqueue(output.event);
       if (output.kind === "started") {
         this.deps.log.info("job started", { serial, job: output.event.name, jobId: output.job.jobId });
-        if (this.deps.fetcher) {
+        if (this.deps.fetcher && !isBuiltInGcode(output.job.gcodeFile)) {
           const request: AnalysisRequest = {
             jobId: output.job.jobId,
             serial,
             name: output.event.name,
             gcodeFile: output.job.gcodeFile,
             startedAt: output.job.startedAt,
+            cloud: output.job.subtaskId !== null,
           };
           // Agent clock, not the report time: replays run sessions faster than real time.
           this.deps.store.requestAnalysis(request, this.now() + (this.deps.analysisDelayMs ?? 20_000));
@@ -171,6 +184,23 @@ export class Agent {
         this.deps.log.info("job ended", { serial, jobId: output.job.jobId, status: output.event.status });
       }
     }
+    this.recordJobFacts(serial, merged, at);
+  }
+
+  /** Once the first layer is down, the report describes this print: keep what identifies its file. */
+  private recordJobFacts(serial: string, print: RawPrint, at: number): void {
+    const job = this.trackers.get(serial)?.current;
+    if (!job || this.factsFor.get(serial) === job.jobId || at - job.startedAt < FACTS_SETTLE_MS) return;
+    const { int, num } = reportFields;
+    const layers = int(print.total_layer_num);
+    if (toGcodeState(print.gcode_state) !== "RUNNING" || !layers || (int(print.layer_num) ?? 0) < 1) return;
+    const remaining = num(print.mc_remaining_time);
+    const percent = num(print.mc_percent) ?? 0;
+    this.factsFor.set(serial, job.jobId);
+    this.deps.store.addJobFacts(job.jobId, {
+      layers,
+      totalMin: remaining && percent <= 80 ? remaining / (1 - percent / 100) : null,
+    });
   }
 
   handleConnection(serial: string, connected: boolean, at: number): void {
@@ -294,7 +324,12 @@ export class Agent {
     if (!fetcher) return;
     for (const request of store.dueAnalyses(this.now(), 2)) {
       try {
-        const file = await fetcher.fetch(request);
+        const active = this.trackers.get(request.serial)?.current?.jobId === request.jobId;
+        const file = await fetcher.fetch(request, active);
+        if (file === "wait") {
+          store.deferAnalysis(request.jobId, this.now() + FACTS_RETRY_MS);
+          continue;
+        }
         if (!file) {
           this.postpone(request.jobId, request.attempts, "file not found");
           continue;
@@ -305,6 +340,15 @@ export class Agent {
             fileMd5: file.md5,
           });
           const plate = selectPlate(plates, plateIndexFromPath(request.gcodeFile));
+          const layers = plate?.layerCurve?.length;
+          if (request.facts && layers && layers !== request.facts.layers) {
+            this.postpone(
+              request.jobId,
+              request.attempts,
+              `${file.fileName} has ${layers} layers, the print has ${request.facts.layers}`,
+            );
+            continue;
+          }
           if (plate) {
             const event: IngestEvent = {
               type: "job.analysis",

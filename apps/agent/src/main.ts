@@ -80,7 +80,9 @@ async function run(): Promise<void> {
   const agent = new Agent({
     printers: cfg.printers.map((p) => ({ serial: p.serial, name: p.name, model: p.model ?? null })),
     source: new LocalMqttSource(cfg.printers, cfg.mqtt.pushallIntervalSec * 1000, log),
-    fetcher: cfg.ftps.enabled ? new FtpsFetcher(cfg.printers, cfg.ftps.searchDirs, cfg.dataDir, log) : null,
+    fetcher: cfg.ftps.enabled
+      ? new FtpsFetcher(cfg.printers, cfg.ftps.searchDirs, cfg.dataDir, log, store)
+      : null,
     store,
     sender: new HttpCloudSender(cfg.cloud),
     log,

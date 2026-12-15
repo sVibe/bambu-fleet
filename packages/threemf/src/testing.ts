@@ -21,6 +21,10 @@ export interface SampleFilament {
 }
 
 export interface Sample3mfOptions {
+  /** Project title in `3D/3dmodel.model`. */
+  title?: string;
+  /** "total estimated time" in the G-code header, e.g. `1h 2m 0s`. */
+  time?: string;
   plateIndex?: number;
   layers?: number;
   /** Purge line in the start G-code, before any `T` command (initial filament). */
@@ -106,6 +110,8 @@ export function buildSampleGcode(options: Sample3mfOptions = {}): { gcode: strin
   const lines: string[] = [
     "; HEADER_BLOCK_START",
     "; BambuStudio synthetic sample",
+    `; model printing time: 1m 0s; total estimated time: ${options.time ?? "1h 2m 0s"}`,
+    `; total layer number: ${layers}`,
     "; HEADER_BLOCK_END",
     "M83",
   ];
@@ -177,6 +183,9 @@ export function buildSample3mf(options: Sample3mfOptions = {}): Uint8Array {
   const { gcode, mmByFilament } = buildSampleGcode(options);
   const files: Record<string, Uint8Array> = {
     "[Content_Types].xml": strToU8('<?xml version="1.0" encoding="UTF-8"?><Types/>'),
+    "3D/3dmodel.model": strToU8(
+      `<?xml version="1.0"?><model><metadata name="Title">${options.title ?? ""}</metadata></model>`,
+    ),
     [`Metadata/plate_${plate}.gcode`]: strToU8(gcode),
     "Metadata/slice_info.config": strToU8(buildSliceInfo(options, mmByFilament)),
     "Metadata/project_settings.config": strToU8(
