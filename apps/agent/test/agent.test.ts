@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { IngestEvent, IngestEventOf, PrinterLiveState } from "@fleet/shared";
 import { ingestBatchSchema } from "@fleet/shared";
+import { buildSample3mf } from "@fleet/threemf/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import { Agent } from "../src/agent.ts";
 import type { CloudSender, SendResult } from "../src/cloud.ts";
@@ -10,7 +11,7 @@ import { buildDemoSession } from "../src/demo.ts";
 import { LocalDirFetcher } from "../src/fetchers/localDir.ts";
 import type { Logger } from "../src/log.ts";
 import { ReplaySource } from "../src/sources/replay.ts";
-import { AgentStore } from "../src/store.ts";
+import { AgentStore, type JobFacts } from "../src/store.ts";
 
 const quiet: Logger = { debug() {}, info() {}, warn() {}, error() {} };
 
@@ -161,5 +162,91 @@ describe("Agent replay of the demo session", () => {
     // Retries are scheduled with backoff; once due they go through.
     expect(store.dueEvents(start + 60_000, 100)).toHaveLength(0);
     expect(store.dueEvents(start + 70_000, 100).length).toBe(Math.min(queued, 100));
+  });
+});
+
+describe("Agent job facts", () => {
+  function setup(layersInFile: number) {
+    const dir = mkdtempSync(join(tmpdir(), "fleet-facts-"));
+    dirs.push(dir);
+    const path = join(dir, "x.gcode.3mf");
+    writeFileSync(path, buildSample3mf({ layers: layersInFile }));
+    let clock = 1_760_000_000_000;
+    let n = 0;
+    const requests: Array<{ facts?: JobFacts; active: boolean }> = [];
+    const store = new AgentStore(":memory:");
+    const sender = new FakeSender();
+    const agent = new Agent({
+      printers: [{ serial: "SN123", name: "H2S", model: "H2S" }],
+      source: { start() {}, async stop() {} },
+      fetcher: {
+        async fetch(request, active) {
+          requests.push({ facts: request.facts, active });
+          if (!request.facts && active) return "wait";
+          return { path, fileName: "x.gcode.3mf", md5: "0".repeat(32), cleanup: async () => {} };
+        },
+      },
+      store,
+      sender,
+      log: quiet,
+      now: () => clock,
+      newId: () => `id${++n}`,
+      analysisDelayMs: 0,
+      timers: false,
+    });
+    agent.start();
+    const report = (print: Record<string, unknown>) => agent.handleReport("SN123", { print }, clock);
+    const analyze = async (afterMs: number) => {
+      clock += afterMs;
+      await agent.runAnalyses();
+      await agent.flushOutbox();
+      return sender.events.filter((e) => e.type === "job.analysis").length;
+    };
+    return { report, analyze, requests, store, tick: (ms: number) => (clock += ms) };
+  }
+  // The previous job's layers linger in the first reports of a new one.
+  const starting = {
+    gcode_state: "PREPARE",
+    subtask_name: "2600111",
+    gcode_file: "/data/Metadata/plate_1.gcode",
+    layer_num: 884,
+    total_layer_num: 884,
+  };
+  const printing = {
+    gcode_state: "RUNNING",
+    layer_num: 1,
+    total_layer_num: 4,
+    mc_percent: 25,
+    mc_remaining_time: 450,
+  };
+
+  it("waits for the first layer, then identifies the file by the print's layers and time", async () => {
+    const t = setup(4);
+    t.report(starting);
+    expect(await t.analyze(0)).toBe(0);
+    t.tick(40_000);
+    t.report(printing);
+    expect(await t.analyze(60_000)).toBe(1);
+    expect(t.requests).toEqual([
+      { facts: undefined, active: true },
+      { facts: { layers: 4, totalMin: 600 }, active: true },
+    ]);
+  });
+
+  it("drops a file whose layers don't match the print", async () => {
+    const t = setup(7);
+    t.report(starting);
+    t.tick(40_000);
+    t.report(printing);
+    expect(await t.analyze(0)).toBe(0);
+    for (let i = 0; i < 5; i++) expect(await t.analyze(3_600_000)).toBe(0);
+    expect(t.store.dueAnalyses(Number.MAX_SAFE_INTEGER, 5)).toEqual([]);
+  });
+
+  it("doesn't look for a file for built-in calibration jobs", async () => {
+    const t = setup(4);
+    t.report({ ...starting, gcode_file: "/usr/etc/print/O1S/auto_cali_for_user_param.gcode" });
+    expect(await t.analyze(0)).toBe(0);
+    expect(t.requests).toEqual([]);
   });
 });

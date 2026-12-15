@@ -11,9 +11,13 @@ export interface FetchedFile {
   cleanup(): Promise<void>;
 }
 
-/** Locates and retrieves the `.gcode.3mf` a job printed. Returns null when it can't be found (yet). */
+/**
+ * Locates and retrieves the `.gcode.3mf` a job printed. Returns null when it can't be found (yet), and
+ * "wait" when the running print hasn't reported enough to identify the file.
+ */
 export interface JobFileFetcher {
-  fetch(request: AnalysisRequest): Promise<FetchedFile | null>;
+  /** `active`: the job is still printing, so its facts may yet arrive. */
+  fetch(request: AnalysisRequest, active: boolean): Promise<FetchedFile | "wait" | null>;
 }
 
 export async function md5File(path: string): Promise<string> {

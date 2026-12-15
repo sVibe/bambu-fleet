@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { IngestEvent } from "@fleet/shared";
+import type { ThreeMfHeader } from "@fleet/threemf";
 import type { TrackedJob, TrackerStore } from "./jobTracker.ts";
 
 export interface AnalysisRequest {
@@ -10,6 +11,17 @@ export interface AnalysisRequest {
   name: string | null;
   gcodeFile: string | null;
   startedAt: number;
+  /** Sent through Bambu Cloud, so the printer stores the file under the job's name. */
+  cloud?: boolean;
+  /** What the printer reported once the print was under way; absent until then. */
+  facts?: JobFacts;
+}
+
+/** Facts about a running print that tell apart files with the same name or title. */
+export interface JobFacts {
+  layers: number;
+  /** Expected total print time; null when too little of the print remains to work it out. */
+  totalMin: number | null;
 }
 
 export interface OutboxRow {
@@ -48,6 +60,13 @@ export class AgentStore implements TrackerStore {
         body TEXT NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0,
         next_at INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS file_headers (
+        serial TEXT NOT NULL,
+        path TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        PRIMARY KEY (serial, path)
       );
     `);
   }
@@ -124,6 +143,34 @@ export class AgentStore implements TrackerStore {
 
   finishAnalysis(jobId: string): void {
     this.db.prepare("DELETE FROM analysis_queue WHERE job_id = ?").run(jobId);
+  }
+
+  /** Record a job's facts for its pending analysis; the first ones win. */
+  addJobFacts(jobId: string, facts: JobFacts): void {
+    this.db
+      .prepare(
+        `UPDATE analysis_queue SET body = json_set(body, '$.facts', json(?))
+         WHERE job_id = ? AND json_extract(body, '$.facts') IS NULL`,
+      )
+      .run(JSON.stringify(facts), jobId);
+  }
+
+  /** Try again later without using up one of the job's attempts. */
+  deferAnalysis(jobId: string, nextAt: number): void {
+    this.db.prepare("UPDATE analysis_queue SET next_at = ? WHERE job_id = ?").run(nextAt, jobId);
+  }
+
+  getFileHeader(serial: string, path: string, size: number): ThreeMfHeader | null {
+    const row = this.db
+      .prepare("SELECT body FROM file_headers WHERE serial = ? AND path = ? AND size = ?")
+      .get(serial, path, size) as { body: string } | undefined;
+    return row ? (JSON.parse(row.body) as ThreeMfHeader) : null;
+  }
+
+  saveFileHeader(serial: string, path: string, size: number, header: ThreeMfHeader): void {
+    this.db
+      .prepare("INSERT OR REPLACE INTO file_headers (serial, path, size, body) VALUES (?, ?, ?, ?)")
+      .run(serial, path, size, JSON.stringify(header));
   }
 
   postponeAnalysis(jobId: string, nextAt: number): void {
