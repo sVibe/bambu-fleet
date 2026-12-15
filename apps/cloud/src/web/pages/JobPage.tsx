@@ -151,8 +151,11 @@ function Filaments({ job }: { job: JobDetail }) {
   if (job.filaments.length === 0) {
     return (
       <Card className="p-4 text-sm text-ink-2">
-        No filament data for this job. The agent couldn't download the job's 3MF from the printer. Check that
-        an SD card or USB stick is inserted and "store sent files on external storage" is on.
+        {/^auto_\w+\.gcode$/.test(job.name)
+          ? "This is one of the printer's built-in calibration jobs, so it has no 3MF and no filament data."
+          : job.status === "printing"
+            ? "No filament data yet. The agent identifies the job's 3MF once the first layer is down."
+            : "No filament data for this job: its 3MF wasn't found on the printer's SD card or USB stick. Check that one is inserted and \"store sent files on external storage\" is on. Reprints from the printer's own history have no file there."}
       </Card>
     );
   }

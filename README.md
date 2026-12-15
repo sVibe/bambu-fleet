@@ -110,6 +110,9 @@ cd apps/agent && cp agent.example.yaml agent.yaml
    - Insert an SD card or USB stick.
    - On newer firmware, enable **"Store sent files on external storage"**.
    - Without this, jobs still appear with status and timing, but without filament or part data.
+   - Files started from the printer's screen are matched by the project title inside the 3MF, then by layer count and
+     print time, once the first layer is down. The first such job on a printer takes a few minutes longer, while the
+     agent reads the start of every file on it. If no file fits, the job stays without part data.
 3. **Check access:**
 
    ```bash
